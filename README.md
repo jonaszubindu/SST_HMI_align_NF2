@@ -1,0 +1,213 @@
+# SST → HMI alignment & NF2 export tool
+
+Modular version of `Align_SST_to_HMI_AIA.ipynb` with two entry points:
+
+* **`run_alignment.py`** — the standard fast path: fully automatic
+  per-step alignment, quantitative verification, final Br↔Bln blink.
+  No interaction, ~90 s per run.
+* **`Align_SST_to_HMI_modular.ipynb`** — the full pipeline cell by
+  cell (disambiguation, reprojections, NF2 export, movies), including
+  the interactive *manual* alignment mode for complex cases.
+
+All logic lives in the importable package `sst_hmi_align/` (shared by
+script and notebook — one implementation), following the layout of the
+earlier SST/IRIS/HMI co-alignment project (`claude_proj`).
+
+```
+SST_HMI_alignment_tool/
+├── run_alignment.py                 ← fast automatic alignment + blink
+├── Align_SST_to_HMI_modular.ipynb   ← full pipeline driver notebook
+├── README.md
+├── external/                        ← vendored STiC tools (py2/, utils_fun_disambig)
+├── downloads/                       ← HMI SHARP cache (auto-filled via JSOC)
+├── output/                          ← exported FITS, gifs, movies
+└── sst_hmi_align/
+    ├── __init__.py
+    ├── config.py           ← AlignConfig: ALL observation settings
+    ├── stic_io.py          ← STiC model/profile, CRISP times
+    ├── field_transform.py  ← disambiguation + LRF (Gary & Hagyard 1989)
+    ├── hmi.py              ← JSOC/drms download, map loading, time matching
+    ├── auto_align.py       ← automatic FOV location (masked NCC) + refinement
+    ├── sst_wcs.py          ← corner offset → helioprojective WCS (per-step)
+    ├── reprojection.py     ← HMI↔SST, SST→CEA (+ coverage masks)
+    ├── export.py           ← NF2 FITS export, masked HMI, 3D cubes
+    └── viz.py              ← plotly overlay, blinks, movies, quick looks
+```
+
+## Quick start
+
+```bash
+conda activate sunpy_env
+python run_alignment.py                    # align + verify + interactive blink
+python run_alignment.py --frame 3 --height 36
+python run_alignment.py --verify-all       # residual table for every frame
+python run_alignment.py --save             # headless; writes output/alignment_blink.gif
+```
+
+The script prints the per-step anchors (with correlation scores), a
+continuum-residual table checked against a 0.15 px threshold
+(`OK` / `CHECK ALIGNMENT`), and the Bln-vs-Br residual, then blinks the
+Bln patch over HMI Br in a window around the SST footprint. It reads
+only the data slices it needs (lazy netCDF4 — no sparsetools, no full
+9 GB profile load).
+
+For a **new observation** edit the `CFG` block at the top of
+`run_alignment.py` (or the identical `AlignConfig(...)` cell in the
+notebook): dates, AR number, paths, plate scales, disambiguation
+angles B/L/P, export heights. In auto mode no manual step is needed;
+the manual slider/blink mode remains available in the notebook
+(`AUTO_ALIGN = False`).
+
+## Old notebook cell → new function
+
+| Original cell(s) | What it did | Now |
+|---|---|---|
+| 0–1 | sys.path setup, load STiC model/profile | `AlignConfig.setup_paths`, `stic_io.load_model/load_profile` |
+| 2 | disambiguation + LRF transform + plots | `field_transform.to_local_reference_frame`, `viz.plot_field_maps/plot_ln_ho` |
+| 3 | drms SHARP download with cache check | `hmi.download_sharp` |
+| 4 | FITS → rotated sunpy maps, crisp times | `hmi.load_segment_maps`, `stic_io.load_crisp_times` |
+| 5 | manual alignment: plotly sliders + blink | `viz.interactive_overlay`, `viz.blink_arrays`, `AlignConfig.manual_offsets` — or `auto_align.find_sst_offset` (see below) |
+| 6–7, 10 | offset → world corners → SST WCS/maps | `sst_wcs.fov_corner_coords / reference_coord / build_sst_maps` |
+| 10 (2nd half) | HMI → SST reprojection | `reprojection.reproject_hmi_to_sst` |
+| 11–14, 18, 30 | blink/movie verification | `viz.blink_maps`, `viz.make_wcs_movie`, `viz.make_overlay_wcs_movie` |
+| 15–16 | SST → CEA (+ mask at native res) | `reprojection.reproject_map_to_cea / reproject_series_to_cea` |
+| 20 | per-frame/height Bln/Bho/azi export loop | `export.export_disambiguated_frame` |
+| 21 | MapSequence → single 3D FITS + TIMES table | `export.save_mapsequence_as_single_fits` |
+| 22–24 | mask HMI CEA Br/Bt/Bp, save | `export.apply_mask_to_map` |
+
+## Bugs fixed during modularisation
+
+1. **Accumulating time list** — `get_closest_hmi_time` appended to a
+   *global* `ts` list on every call, so the parsed HMI time array grew
+   with each loop iteration (correct result, but O(N²) and fragile).
+   Times are now parsed once with `hmi.parse_tai_times`.
+2. **HDU-order segment selection** — cell 4 built continuum maps by
+   taking every 7th HDU of the download list; `hmi.load_segment_maps`
+   selects files by segment name instead.
+3. **3D data into `make_fitswcs_header`/`Map`** — cell 20's
+   `create_map(mode="single")` passed a `(1, ny, nx)` cube; the export
+   now always builds per-frame 2D maps.
+4. Variable shadowing (`scale` reused for both the time scale string
+   and the WCS pixel scale) removed.
+5. **Half-pixel extent in the manual blink** — the quick-look overlay
+   drew HMI with `extent=[x, x+n/sf]`, but imshow extents address pixel
+   *edges* while the corner convention addresses pixel *centers*: the
+   HMI layer sat half an HMI pixel (~0.25") up/right. Display-only
+   (the WCS pipeline never used this math); fixed in the notebook cell.
+
+## Quirks preserved on purpose (flagged, please verify once)
+
+- **Azimuth units in `build_b_vector`**: as in the notebook, the
+  disambiguated azimuth enters `sin(-Bazi)` / `cos(Bazi)` *without*
+  `deg2rad`, while the inclination is converted. If
+  `get_acute_angle` returns degrees this is likely a latent bug —
+  check before trusting the LRF vectors.
+- **Corner-extent axis order**: the notebook used `shape[1]` (ny) for
+  the x-extent and `shape[2]` (nx) for the y-extent of the FOV corners.
+  Harmless for the (square) 0828 FOV; the notebook calls
+  `fov_corner_coords(nx_ext=ny, ny_ext=nx)` to reproduce it, with a
+  comment at the call site.
+- SST frame headers are stamped with the *nearest HMI time*
+  (`snap_to_times=hmi_times`), exactly as the notebook did — HMI does
+  not evolve between its 12-min steps, so SST frames are glued to the
+  HMI timestamps rather than differentially rotated within a step.
+
+## Geometry consistency (changed vs. the original notebook)
+
+The original hard-coded `hmi_times[0]` as the export reference time
+while the verification maps used the first CRISP time — harmless there
+because masks and data were rebuilt together, but split into modules it
+produced a ~0.7" (≈2 CEA px) differential-rotation offset between mask
+and exported data. Now: the manual-alignment reference coordinate is
+declared at `hmi_times[0]` (the map it was measured on), and
+`export.export_disambiguated_frame(template_map=...)` reuses the exact
+WCS of the continuum SST map of the same frame, so masks and exported
+quantities share their geometry by construction.
+
+## Automatic alignment mode
+
+`auto_align.find_sst_offset(hmi_data, sst_image, cfg.scale_factor)`
+replaces the manual slider/blink step (toggle `AUTO_ALIGN` in notebook
+section 4). Ported from the SST/IRIS/HMI co-alignment pipeline
+(claude_proj `utils/image_align.py`), reduced to the translation-only
+problem here (known plate scale, north-up maps):
+
+1. anti-alias the SST continuum image and resample it to the HMI plate
+   scale (pixel-edge `zoom` convention — the default endpoint-aligned
+   mode has a systematic ~1 px scale error over the template);
+2. masked normalised cross-correlation (Padfield 2012) of the template
+   over the full HMI cutout, restricted to fully-overlapping
+   placements, with parabolic sub-pixel refinement;
+3. second pass: crop the reference to the coarse match and
+   re-normalise over that common region — without this, a sunspot
+   filling different fractions of the two images clips at different
+   percentile levels and biases the peak by ~1 px;
+4. returns the HMI pixel of the SST lower-left corner + a Pearson
+   score (> 0.5 solid, < 0.2 unreliable); after refinement the per-step
+   results feed `sst_wcs.build_sst_maps_per_step` directly (equivalent
+   fudge factors are printed for bookkeeping / comparison with
+   hand-tuned values).
+
+Verified on synthetic scenes: recovery to ≤ 0.01 HMI px (clean),
+~0.1 px with NaN borders; optional `search_flips=True` detects flipped
+data orientation (warning only — the pipeline assumes north-up).
+Correlate the SST frame *closest in time* to the HMI reference; any
+time mismatch puts solar rotation straight into the offset.
+
+`refine_offset_wcs` (called after `find_sst_offset` in the notebook)
+closes the loop: it builds the SST map from the current corner
+**through the pipeline's own construction** (`fov_corner_coords` →
+`reference_coord` → `build_sst_map`), reprojects it back onto the HMI
+grid, measures the residual with `residual_shift`, corrects the corner
+and iterates. This nulls the ~0.3–0.5 px sub-pixel systematic that
+accumulates between the template-correlation measurement and the
+corner→WCS conventions (measured end-to-end on real data: continuum
+residual on the CEA grid −0.63 px → +0.06 px). Hard-won lesson: the
+loop must be closed through the *same* map construction the pipeline
+uses — closing it through a map built in the HMI map's SDO frame
+instead of the pipeline's Earth/T_OBS frame left a uniform ~0.25 px
+shift imprinted on every pipeline product.
+
+**Per-step anchoring**: propagating a single alignment anchor across
+HMI time steps with `propagate_with_solar_surface` relies on a
+differential-rotation model. Measured with HMI-only data (CCD 08:24
+propagated onto the CEA 08:36 grid), the model misses the region's
+actual 12-min motion by ~0.36 native px, and the pipeline inherited
+~0.6 px on every frame paired with the non-anchor step. In auto mode
+the notebook therefore aligns *each HMI step independently*
+(`sst_wcs.build_sst_maps_per_step`) — the measurement replaces the
+model, and all frames verify at ≤0.08 px.
+
+**Geometry consistency guarantee**: the alignment is measured once per
+HMI step *before* any map is built; `build_sst_maps_per_step` is the
+only place WCS headers are created, and every downstream product
+(masks, Bln/Bho/azi exports via `template_map=`, masked Br/Bt/Bp,
+movies, blinks) is a pure consumer of those headers. In auto mode the
+fudge factors are bookkeeping/display only — to impose your own
+offsets use `AUTO_ALIGN = False` in the notebook, where the fudges
+become the single geometry source through the same construction path.
+
+**Alignment error budget** (measured on the 2022-05-16 data): plotting
+via `viz.blink_overlay`/autoalign is exact to ~0.002 px (verified at
+the rendered-pixel level with real data); mask hole vs data patch
+agree to ~0.05 px; per-step continuum alignment is good to ~0.08
+native CEA px on all frames; the *remaining* ~0.5 px (~0.25") apparent
+offset between SST Bln and HMI Br when blinking is physical —
+line-of-sight vs radial field components at μ≈0.83 plus
+formation-height differences displace the apparent magnetic structures
+even under perfect geometric alignment. On top of that, blinking a
+0.16"-sharp SST image against ~1"-resolution HMI *reads* as an extra
+0.5–1 px shift (blurred-edge perception); the PSF-matched (downsampled)
+comparison and the rendered-pixel cross-correlation both show the
+layers are coincident.
+
+## Requirements
+
+Python ≥ 3.10, `numpy`, `astropy`, `sunpy`, `drms`, `reproject`,
+`matplotlib`, `plotly`, `tqdm`, `netCDF4`, `pillow` (gif export).
+Locally: the `sunpy_env` conda environment has everything; the big
+STiC `.nc` files live in `~/Desktop/stic_tools/`. The STiC tools
+(`sparsetools`, `utils_fun_disambig`) are vendored in `external/` and
+put on `sys.path` by `AlignConfig.setup_paths()`; `run_alignment.py`
+reads the netCDF files directly and does not need `sparsetools` at
+all.

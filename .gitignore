@@ -1,0 +1,17 @@
+# Regenerable data — never commit
+# downloads/: HMI SHARP cache (re-downloaded from JSOC on demand)
+# output/: exported FITS, gifs, movies (15+ GB)
+downloads/
+output/
+
+# Big observation data lives outside the repo (~/Desktop/stic_tools)
+*.nc
+*.npz
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
