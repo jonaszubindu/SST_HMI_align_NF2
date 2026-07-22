@@ -149,10 +149,10 @@ def to_local_reference_frame(model, cfg,
     Bhstr, Bhinc, Bhazi = to_sphr(Bhvect)
 
     disambig = deepcopy(model)
-    disambig.Bhstr = Bhstr
-    disambig.Bhinc = Bhinc
-    disambig.Bhazi = Bhazi
-    disambig.Bhln = Bhstr * np.cos(np.deg2rad(Bhinc))
-    disambig.Bhho = Bhstr * np.sin(np.deg2rad(Bhinc))
+    disambig.BHstr = Bhstr
+    disambig.BHinc = Bhinc
+    disambig.BHazi = Bhazi
+    disambig.BHln = Bhstr * np.cos(np.deg2rad(Bhinc))
+    disambig.BHho = Bhstr * np.sin(np.deg2rad(Bhinc))
 
     return disambig, Bvect, Bhvect

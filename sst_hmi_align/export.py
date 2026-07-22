@@ -31,7 +31,7 @@ def export_disambiguated_frame(model, hmi_cea_maps, hmi_cea_times,
                                scale=None, crpix=None,
                                tag: str = "obs",
                                oversample: float = 2.0,
-                               quantities=("Bln", "Bho", "azi"),
+                               quantities=("BHln", "BHho", "BHazi"),
                                save: bool = True):
     """
     Reproject the disambiguated field components of one SST frame at
@@ -39,7 +39,7 @@ def export_disambiguated_frame(model, hmi_cea_maps, hmi_cea_times,
 
     Parameters
     ----------
-    model : disambiguated sparsetools model (attributes Bln, Bho, azi
+    model : disambiguated sparsetools model (attributes BHln, BHho, BHazi
         or whatever is listed in ``quantities``; shape nt,ny,nx,ndep)
     hmi_cea_maps / hmi_cea_times : CEA reference maps + parsed times
     frame : SST time index
