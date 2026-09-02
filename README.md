@@ -15,7 +15,8 @@ earlier SST/IRIS/HMI co-alignment project (`claude_proj`).
 
 ```
 SST_HMI_alignment_tool/
-├── run_alignment.py                 ← fast automatic alignment + blink
+├── run_alignment.py                 ← fast automatic alignment + blink (STiC/NF2 use case)
+├── align_chromis.py                 ← SSTRED/CHROMIS cube alignment + AIA overlays
 ├── Align_SST_to_HMI_modular.ipynb   ← full pipeline driver notebook
 ├── README.md
 ├── external/                        ← vendored STiC tools (py2/, utils_fun_disambig)
@@ -25,9 +26,11 @@ SST_HMI_alignment_tool/
     ├── __init__.py
     ├── config.py           ← AlignConfig: ALL observation settings
     ├── stic_io.py          ← STiC model/profile, CRISP times
+    ├── sstred_io.py        ← lazy SSTRED/CHROMIS cube access (memmap)
     ├── field_transform.py  ← disambiguation + LRF (Gary & Hagyard 1989)
     ├── hmi.py              ← JSOC/drms download, map loading, time matching
-    ├── auto_align.py       ← automatic FOV location (masked NCC) + refinement
+    ├── aia.py              ← AIA cutout loading, WCS overlays, registration checks
+    ├── auto_align.py       ← automatic FOV location (masked NCC) + rotation + refinement
     ├── sst_wcs.py          ← corner offset → helioprojective WCS (per-step)
     ├── reprojection.py     ← HMI↔SST, SST→CEA (+ coverage masks)
     ├── export.py           ← NF2 FITS export, masked HMI, 3D cubes
@@ -200,6 +203,65 @@ even under perfect geometric alignment. On top of that, blinking a
 0.5–1 px shift (blurred-edge perception); the PSF-matched (downsampled)
 comparison and the rendered-pixel cross-correlation both show the
 layers are coincident.
+
+## SSTRED/CHROMIS cubes + AIA (`align_chromis.py`)
+
+Extends the tool to SSTRED 'corrected' image cubes (tabular WCS,
+nominal pointing only — measured up to ~70" off — and a derotated FOV
+that is a *rotated rectangle* inside NaN padding) and to AIA:
+
+1. **Rotation-aware auto-alignment.** `auto_align` gained
+   `rotate_image` (canonical rotation for aligner + consumers),
+   `estimate_rotation_candidates` (rectangle tilt from the NaN
+   footprint — the 90°-ambiguous *chip* angle; the sky angle can sit
+   >10° away due to the parallactic offset), a coarse score scan, and
+   `refine_rotation`: the fine angle comes from a parabola through the
+   *inscribed-circle* NCC score averaged over several frames. The
+   circle crop is essential — with the full diamond footprint the
+   score is biased by the angle-dependent valid-pixel population;
+   cropped, two independent estimates agree to ~0.3-0.5°.
+2. **Anchor + per-scan drift.** The anchor scan (nearest an
+   `hmi.ic_45s` continuum frame, downloaded at 3-min cadence) is
+   aligned with the standard corner + closed-loop refinement;
+   remaining scans get their pointing drift (measured in-cube by
+   cross-correlation — 'corrected' cubes keep ~0.1"/min telescope
+   drift) as per-scan CRVAL offsets.
+3. **Alignment saved as JSON** (`output_20260603/alignment_*.json`):
+   rotation, anchor WCS header, per-scan offsets and times.
+   `align_chromis.scan_map(align, scan, wav)` rebuilds an aligned
+   sunpy Map for any scan/wavelength on demand — the 13-20 GB cubes
+   are never rewritten.
+4. **AIA through the WCS.** SST is anchored to HMI; AIA shares the SDO
+   master pointing, so overlays on any AIA channel follow from the
+   coordinate objects alone (no separate alignment step). The residual
+   HMI↔AIA co-registration is *measured* per dataset
+   (`aia.hmi_aia_registration`, |B| vs 1600/1700; EUV inherits the
+   same pointing) so the "unambiguous" claim is checked, not assumed;
+   `aia.refine_vs_aia` + `aia.shift_map` exist as an optional separate
+   step when sub-AIA-pixel registration against one channel matters.
+
+**⚠ Free HMI search has two failure modes — chain from an anchor.**
+Measured on the 2026-06-03 data: (i) *90°-family pseudo-matches* — at
+HMI resolution a roughly round sunspot plus scattered pores matched at
+a 90°-rotated orientation with a "solid-looking" score (wrong vs right
+family indistinguishable on the HMI side, 0.66 vs 0.89 when checked
+SST-against-SST at native resolution); three of four cubes initially
+locked into the wrong family. (ii) *Pseudo-locks outside the crop* —
+the ic search window is built around the cube's nominal WCS-TAB
+pointing, which was up to ~70" off; when the true position falls
+outside, the solver picks the best available lookalike elsewhere in
+the AR complex (caught by a ~120" cross-cube inconsistency).
+
+The robust procedure, built into the script: align ONE cube freely,
+**validate its orientation visually** (light-bridge / pore
+constellation), then align every other cube with
+`align_chromis.py --cube <path> --anchor-json alignments/<anchor>.json`
+— rotation and position are then measured SST-against-SST at native
+resolution against the validated anchor (immune to both failure
+modes), and HMI only polishes the final sub-pixel. Cubes of one series
+agree to ~0.3° this way; a cube reduced with a different SSTRED
+`direction` shows up as a genuinely different angle (here +33.9° vs
++143° for the others). `--rotation <deg>` alone fixes just the angle.
 
 ## Requirements
 

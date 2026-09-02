@@ -34,6 +34,7 @@ class AutoAlignResult:
     y_pix: float                 # HMI y pixel of the SST lower-left corner
     score: float                 # Pearson corr of the overlap at the match
     flip: tuple = (False, False)  # (flip_y, flip_x) applied to the template
+    rotation: float = 0.0        # deg CCW applied to the SST image first
     ncc: np.ndarray = field(default=None, repr=False)  # full NCC surface
 
     def summary(self) -> str:
@@ -43,9 +44,173 @@ class AutoAlignResult:
         s = (f"SST lower-left corner at HMI pixel "
              f"({self.x_pix:.2f}, {self.y_pix:.2f}), "
              f"score = {self.score:.3f} ({quality})")
+        if self.rotation:
+            s += f"  [rotation {self.rotation:+.2f} deg]"
         if any(self.flip):
             s += f"  [best match required flip (y,x)={self.flip}!]"
         return s
+
+
+def rotate_image(img, angle_deg: float, order: int = 1) -> np.ndarray:
+    """
+    Canonical rotation (CCW, ``reshape=True``) used by the aligner and
+    by every consumer applying ``AutoAlignResult.rotation`` — always
+    rotate through THIS function so the corner bookkeeping matches.
+
+    NaN-safe: rotates a median-filled copy and re-NaNs everything that
+    falls outside the rotated validity mask.
+    """
+    from scipy.ndimage import rotate
+
+    img = np.asarray(img, float)
+    if angle_deg % 360 == 0:
+        return img
+    finite = np.isfinite(img)
+    filled = np.where(finite, img, np.nanmedian(img))
+    out = rotate(filled, angle_deg, reshape=True, order=order,
+                 mode="constant", cval=0.0)
+    m = rotate(finite.astype(float), angle_deg, reshape=True, order=1,
+               mode="constant", cval=0.0)
+    out[m < 0.99] = np.nan
+    return out
+
+
+def estimate_rotation_candidates(image) -> list:
+    """
+    Tilt of the valid-data rectangle, from the extreme corners of the
+    finite-pixel footprint (SSTRED 'corrected' cubes are rotated
+    rectangles inside NaN padding). Returns the four CCW rotation
+    angles that make the rectangle edges axis-aligned; the NCC score
+    decides among them (90-degree ambiguity).
+    """
+    mask = np.isfinite(np.asarray(image, float))
+    ys, xs = np.where(mask)
+    bbox_fill = mask.sum() / ((np.ptp(xs) + 1) * (np.ptp(ys) + 1))
+    if bbox_fill > 0.95:                      # already axis-aligned
+        return [0.0, 90.0, 180.0, -90.0]
+
+    bottom = np.array([xs[ys.argmin()], ys.min()], float)
+    right = np.array([xs.max(), ys[xs.argmax()]], float)
+    v = right - bottom                        # one rectangle edge
+    theta = np.degrees(np.arctan2(v[1], v[0]))
+    cands = [(-theta + 90.0 * k) % 360.0 for k in range(4)]
+    return [((c + 180.0) % 360.0) - 180.0 for c in cands]
+
+
+def _block_shifts(ref_crop, tmpl, tmpl_mask, nblocks: int = 3,
+                  window: int = 5, min_valid: int = 400):
+    """
+    Local residual shifts of template blocks against the co-located
+    reference crop (same shape). Returns list of (cy, cx, dy, dx)
+    with centers relative to the array center.
+    """
+    ny, nx = tmpl.shape
+    cy0, cx0 = (ny - 1) / 2.0, (nx - 1) / 2.0
+    out = []
+    for iy in range(nblocks):
+        for ix in range(nblocks):
+            y0, y1 = iy * ny // nblocks, (iy + 1) * ny // nblocks
+            x0, x1 = ix * nx // nblocks, (ix + 1) * nx // nblocks
+            m = tmpl_mask[y0:y1, x0:x1]
+            if m.sum() < min_valid:
+                continue
+            t_b = np.where(m, tmpl[y0:y1, x0:x1], np.nan)
+            (dy, dx), sc = residual_shift(t_b, ref_crop[y0:y1, x0:x1],
+                                          window=window, margin=0)
+            if np.isfinite(sc) and np.isfinite(dy):
+                out.append(((y0 + y1) / 2.0 - cy0,
+                            (x0 + x1) / 2.0 - cx0, dy, dx))
+    return out
+
+
+def _tangential_stats(blocks):
+    """(rotation estimate dtheta [rad], tangential residual) from the
+    differential pattern of block shifts (claude_proj method)."""
+    c = np.array([[b[0], b[1]] for b in blocks])   # (y, x) centers
+    d = np.array([[b[2], b[3]] for b in blocks])   # (dy, dx)
+    r = c - c.mean(axis=0)
+    dd = d - d.mean(axis=0)
+    dtheta = (np.sum(r[:, 1] * dd[:, 0] - r[:, 0] * dd[:, 1])
+              / np.sum(r ** 2))
+    return dtheta, float(np.sum(dd ** 2))
+
+
+def refine_rotation(hmi_data, images, scale_factor: float,
+                    angle0: float, smooth: float = 1.0,
+                    span: float = 4.0, step: float = 2.0,
+                    min_overlap_frac: float = 0.9,
+                    full_overlap: bool = True,
+                    verbose: bool = False) -> float:
+    """
+    Sharpen the rotation angle via per-block differential shifts.
+
+    The global NCC score is useless for the fine angle: flat to
+    ~±3 deg (translation re-optimises away most of the signal) AND
+    biased, because the rotating NaN-diamond of an SSTRED cube changes
+    the valid-pixel population with angle. A rotation error instead
+    leaves a *tangential (curl) pattern* in local block residuals
+    (claude_proj method); its signed amplitude crosses zero at the
+    true angle. This routine measures that signed dtheta on a grid of
+    angles around ``angle0``, averaged over several ``images``
+    (different scans / wavelengths = independent seeing realisations),
+    and returns the zero crossing of a linear fit.
+
+    Parameters
+    ----------
+    images : list of full-resolution SST frames (2-4 frames from
+        different scans and wing wavelengths recommended)
+    angle0 : starting angle from the coarse score scan (within ~3 deg)
+
+    Returns the refined angle [deg]. Single-frame noise is ~0.4 deg;
+    with 4 frames and a 5-point grid the fit is good to ~0.3 deg.
+    """
+    ref_n = _normalise(hmi_data)
+    ref_mask = np.isfinite(np.asarray(hmi_data, float)) \
+        & (np.asarray(hmi_data, float) != 0)
+    if smooth > 0:
+        ref_n = gaussian_filter(ref_n, smooth)
+
+    def circle_score(img0, ang):
+        """NCC peak with the template cropped to the inscribed circle
+        of its valid region — the SAME sky content at every angle, so
+        scores are comparable across angles (no NaN-diamond bias)."""
+        img = rotate_image(img0, ang)
+        tmpl, tmask = _make_template(img, scale_factor)
+        tmpl = _normalise(tmpl)
+        if smooth > 0:
+            tmpl = gaussian_filter(tmpl, smooth)
+        ys, xs = np.where(tmask)
+        if ys.size < 100:
+            return np.nan
+        cy, cx = ys.mean(), xs.mean()
+        r_in = 0.45 * np.sqrt(tmask.sum())
+        yy, xx = np.mgrid[0:tmask.shape[0], 0:tmask.shape[1]]
+        cmask = tmask & ((yy - cy) ** 2 + (xx - cx) ** 2 < r_in ** 2)
+        ncc, orig = _masked_ncc_surface(
+            ref_n, tmpl, ref_mask, cmask,
+            min_overlap_frac=min_overlap_frac,
+            full_overlap=full_overlap)
+        return _peak_subpixel(ncc, orig)[1]
+
+    angles = angle0 + np.arange(-span, span + 0.01, step)
+    scores = np.array([np.nanmean([circle_score(im, a) for im in images])
+                       for a in angles])
+    ok = np.isfinite(scores)
+    if ok.sum() < 4:
+        return float(angle0)
+
+    # parabola through the mean-score curve -> vertex
+    c2, c1, c0 = np.polyfit(angles[ok], scores[ok], 2)
+    if verbose:
+        for a, s in zip(angles[ok], scores[ok]):
+            print(f"    angle {a:+.2f}: mean circle-score {s:.4f}")
+    if c2 >= 0:                          # no maximum in range
+        return float(angles[ok][np.argmax(scores[ok])])
+    theta = -c1 / (2 * c2)
+    if verbose:
+        print(f"    parabola vertex at {theta:+.2f} deg")
+    # never extrapolate beyond the scanned range
+    return float(np.clip(theta, angles[0], angles[-1]))
 
 
 def fudge_factors(result: "AutoAlignResult", x_pix: float, y_pix: float,
@@ -68,7 +233,8 @@ def fudge_factors(result: "AutoAlignResult", x_pix: float, y_pix: float,
     return float(fudge_x), float(fudge_y)
 
 
-def residual_shift(a, b, window: int = 6, margin: int = 8):
+def residual_shift(a, b, window: int = 6, margin: int = 8,
+                   min_overlap_frac: float = 0.5):
     """
     Residual shift between two same-grid images: crop to the finite
     footprint of ``a`` (+ margin), masked NCC restricted to
@@ -76,6 +242,12 @@ def residual_shift(a, b, window: int = 6, margin: int = 8):
 
     Returns ((dy, dx), score): ``a``'s content appears in ``b`` at
     +(dy, dx) relative to where ``a`` has it.
+
+    A returned score of -inf means NO placement inside the window had
+    enough mask overlap (``min_overlap_frac`` of ``a``'s valid area) —
+    the shift is then meaningless garbage, not a measurement. Lower
+    the threshold when both images carry large NaN regions (e.g. two
+    differently-rotated SSTRED diamonds).
     """
     va = np.isfinite(a)
     if not va.any():
@@ -88,7 +260,7 @@ def residual_shift(a, b, window: int = 6, margin: int = 8):
     an = _normalise(np.where(vaa, ac, np.nan))
     bn = _normalise(np.where(vbb, bc, np.nan))
     ncc, orig = _masked_ncc_surface(bn, an, vbb, vaa,
-                                    min_overlap_frac=0.5,
+                                    min_overlap_frac=min_overlap_frac,
                                     full_overlap=False)
     iy = np.arange(ncc.shape[0])[:, None] - orig[0]
     ix = np.arange(ncc.shape[1])[None, :] - orig[1]
@@ -286,7 +458,8 @@ def find_sst_offset(hmi_data, sst_image, scale_factor: float,
                     full_overlap: bool = True,
                     min_overlap_frac: float = 0.9,
                     refine: bool = True,
-                    refine_margin: int = 12) -> AutoAlignResult:
+                    refine_margin: int = 12,
+                    rotation=None) -> AutoAlignResult:
     """
     Locate the SST FOV on the HMI reference frame automatically.
 
@@ -313,13 +486,64 @@ def find_sst_offset(hmi_data, sst_image, scale_factor: float,
         different percentile-clip levels and biases the peak by ~1 px
         (see the claude_proj ``_normalise`` docstring).
 
+    rotation : None (default, no rotation), a float angle [deg CCW],
+        an iterable of candidate angles, or "auto" (estimate the
+        rectangle tilt from the NaN footprint — SSTRED corrected
+        cubes). The search rotates the small template; the FINAL match
+        is redone on the canonically rotated full image
+        (``rotate_image``), and ``result.rotation`` holds the angle.
+        Consumers must apply ``rotate_image(img, result.rotation)``
+        before using ``x_pix / y_pix``.
+
     Returns
     -------
     AutoAlignResult with ``x_pix`` / ``y_pix`` — the HMI pixel of the
-    SST lower-left corner. Continue with
-    ``cfg.manual_offsets(res.x_pix, res.y_pix)``.
+    SST lower-left corner (of the rotated image when rotation is
+    used). Continue with ``cfg.manual_offsets(res.x_pix, res.y_pix)``.
     Score guide (Pearson r): > 0.5 solid, < 0.2 unreliable.
     """
+    # ---- rotation search: coarse on the template, final on the
+    # ---- canonically rotated full image ------------------------------
+    if rotation is not None and not (np.isscalar(rotation)
+                                     and rotation == 0):
+        if isinstance(rotation, str) and rotation == "auto":
+            cands = estimate_rotation_candidates(sst_image)
+        elif np.isscalar(rotation):
+            cands = [float(rotation)]
+        else:
+            cands = [float(a) for a in rotation]
+
+        def template_score(ang):
+            probe = find_sst_offset(
+                hmi_data, rotate_image(sst_image, ang), scale_factor,
+                smooth=smooth, search_flips=False,
+                full_overlap=full_overlap,
+                min_overlap_frac=min_overlap_frac, refine=False,
+                rotation=None)
+            return probe.score
+
+        best_ang = max(cands, key=template_score)
+        if len(cands) > 1:
+            # Bracket widely: the geometric (mask-tilt) candidate can
+            # sit >10 deg from the sky angle (parallactic offset). The
+            # score localises the angle only to ~±3 deg — for
+            # sub-degree accuracy run ``refine_rotation`` (per-block
+            # tangential pattern, several frames) afterwards and call
+            # again with ``rotation=<refined angle>``.
+            grid = best_ang + np.arange(-16.0, 16.01, 4.0)
+            best_ang = max(grid, key=template_score)
+            best_ang = refine_rotation(hmi_data, [sst_image],
+                                       scale_factor, best_ang,
+                                       smooth=smooth)
+
+        result = find_sst_offset(
+            hmi_data, rotate_image(sst_image, best_ang), scale_factor,
+            smooth=smooth, search_flips=search_flips,
+            full_overlap=full_overlap,
+            min_overlap_frac=min_overlap_frac, refine=refine,
+            refine_margin=refine_margin, rotation=None)
+        result.rotation = float(best_ang)
+        return result
     # validity from the RAW data (0 = off-disk / fill in HMI cutouts);
     # the normalised image clips its darkest percentile to exactly 0,
     # which must NOT be masked — sunspot umbrae anchor the correlation

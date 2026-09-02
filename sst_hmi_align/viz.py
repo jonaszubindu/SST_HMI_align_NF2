@@ -298,10 +298,12 @@ def overlay_maps(map_bottom, map_top, cmap_bottom: str = "RdGy_r",
     the SST data should fill the NaN hole seamlessly — any visible rim
     or offset means the alignment (or mask) is off.
 
-    ``vlim`` sets symmetric color limits (magnetograms); ``xlim`` /
-    ``ylim`` are pixel ranges on the bottom map.
+    ``vlim`` sets symmetric color limits (magnetograms); ``vlim=None``
+    uses per-map percentile scaling (1-99.5%). ``xlim`` / ``ylim`` are
+    pixel ranges on the bottom map.
     """
-    kw = {} if vlim is None else {"vmin": -vlim, "vmax": vlim}
+    kw = {"clip_interval": (1, 99.5) * u.percent} if vlim is None \
+        else {"vmin": -vlim, "vmax": vlim}
 
     fig = plt.figure(figsize=(10, 5), dpi=dpi)
     ax = fig.add_subplot(projection=map_bottom.wcs)
@@ -336,6 +338,9 @@ def blink_overlay(map_bottom, map_top, cmap_bottom: str = "RdGy_r",
     oversampled CEA grid: rendering such a map full-size for every
     animation frame exhausts memory and can kill the kernel.
 
+    ``vlim=None`` uses per-map percentile scaling (1-99.5%) instead of
+    raw min/max, so outliers don't flatten the display.
+
     Display with ``HTML(ani.to_jshtml())`` and keep a reference.
     """
     if xlim is not None and ylim is not None:
@@ -345,7 +350,8 @@ def blink_overlay(map_bottom, map_top, cmap_bottom: str = "RdGy_r",
         map_top = map_top.submap(bl, top_right=tr)
         xlim = ylim = None          # already cropped
 
-    kw = {} if vlim is None else {"vmin": -vlim, "vmax": vlim}
+    kw = {"clip_interval": (1, 99.5) * u.percent} if vlim is None \
+        else {"vmin": -vlim, "vmax": vlim}
 
     fig = plt.figure(figsize=(10, 5), dpi=dpi)
     ax = fig.add_subplot(projection=map_bottom.wcs)

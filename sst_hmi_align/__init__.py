@@ -8,6 +8,8 @@ Modules
 -------
 config          AlignConfig — all observation-specific settings
 stic_io         STiC model / profile / CRISP time loading
+sstred_io       lazy SSTRED/CHROMIS image-cube access (memmap)
+aia             AIA cutouts, WCS overlays, registration checks
 field_transform azimuth disambiguation + local-reference-frame transform
 hmi             JSOC download, map loading, time matching
 auto_align      automatic FOV location by masked cross-correlation
@@ -19,7 +21,8 @@ viz             overlays, blink animations, movies, quick looks
 
 from .config import AlignConfig
 from . import stic_io, field_transform, hmi, sst_wcs, reprojection, \
-    export, viz, auto_align
+    export, viz, auto_align, sstred_io, aia
 
 __all__ = ["AlignConfig", "stic_io", "field_transform", "hmi",
-           "sst_wcs", "reprojection", "export", "viz", "auto_align"]
+           "sst_wcs", "reprojection", "export", "viz", "auto_align",
+           "sstred_io", "aia"]

@@ -1,8 +1,10 @@
 # Regenerable data — never commit
-# downloads/: HMI SHARP cache (re-downloaded from JSOC on demand)
-# output/: exported FITS, gifs, movies (15+ GB)
+# downloads*/: HMI caches (re-downloaded from JSOC on demand)
+# output*/: exported FITS, gifs, movies (15+ GB)
 downloads/
+downloads_*/
 output/
+output_*/
 
 # Big observation data lives outside the repo (~/Desktop/stic_tools)
 *.nc
