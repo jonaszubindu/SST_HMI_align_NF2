@@ -6,6 +6,9 @@ downloads_*/
 output/
 output_*/
 
+# NF2 run configs: copied to the cluster by hand, not versioned here
+nf2_configs/
+
 # Big observation data lives outside the repo (~/Desktop/stic_tools)
 *.nc
 *.npz

@@ -98,13 +98,66 @@ the manual slider/blink mode remains available in the notebook
    HMI layer sat half an HMI pixel (~0.25") up/right. Display-only
    (the WCS pipeline never used this math); fixed in the notebook cell.
 
+## Azimuth disambiguation options and the NF2 azimuth convention
+
+`field_transform.to_local_reference_frame(model, cfg, method=...)`
+(notebook: `DISAMBIG_METHOD` in section 2, HMI option runs in 7b):
+
+| method | what it does | vs HMI, 2022-05-16 frame 0, ltau idx 20 (aligned / reversed) |
+|---|---|---|
+| `"legacy"` | original notebook, bit for bit. Compares STiC `azi` (radians) with a potential-field reference in **degrees** against a π/2 threshold → flips ~99 % of pixels, i.e. effectively raw azimuth + 180° everywhere | 70 % / 2 % |
+| `"potential"` | the same potential-field method with consistent units and a wrapped angle difference | 57 % / 11 % |
+| `"hmi"` | each pixel takes `azi` or `azi + π`, whichever is closer to the HMI SHARP CEA vector field mapped into the SST image frame; weak-HMI pixels (< `min_hmi_bh`, default 100 G) keep the legacy choice | 73 % / 0 % |
+
+The degree/radian mix-up comes from adapting ISPy's
+`inv/disambiguation.py` (all degrees, threshold 90°) to STiC's radian
+azimuth: `utils_fun_disambig.get_acute_angle` got a π/2 default, while
+some notebooks kept the `*180/π` on the reference.
+
+**NF2 convention.** NF2's `los_trv_azi` loader (v0.3 and v0.4.x, all
+branches checked) loads `π − azi` and uses `B_x = B_trv sin(·)`,
+`B_y = B_trv cos(·)`. Our `BHazi` means `B_x = −B_trv sin`,
+`B_y = +B_trv cos`, so NF2 reads a plain `BHazi` file with **every SST
+horizontal vector reversed** relative to SHARP (measured: 70 % of
+strong-field pixels opposite to HMI for the v02 NF2 input files).
+`to_local_reference_frame` therefore also returns `BHazi_nf2 =
+(BHazi + π) mod 2π`; the notebook exports that by default. Azimuths
+are now reprojected as (cos, sin) pairs — the old direct reprojection
+averaged angles across the 0/2π wrap into reversed values (~0.2 % of
+pixels).
+
+**NF2 settings.** `nf2_configs/nf2_13010_1.5slice_first_v03_autodisambig.yaml`
+lets NF2 disambiguate during the extrapolation: `ambiguous_azimuth:
+true` on the SST boundary and `ambiguous: true` on the
+`boundary_los_trv_azi` loss (the loss then only compares the axis of
+the transverse field; the sign comes from the disambiguated SHARP layer
+at z = 0 plus force-free continuity), plus a `los_trv_azi_boundary`
+callback with the matching `data.validation` entry. Validated with NF2
+v0.4.3's `normalize_config`. To use pre-disambiguated data instead,
+export with `method="hmi"` and set both flags to `false` — `B_azi`
+must then be the `*_BHazi_nf2_*` file.
+
+### Fixing existing exports and NF2 configs (`tools/`)
+
+* `tools/fix_azi_for_nf2.py` — standalone (numpy + astropy), runs on
+  the cluster. Writes `*_BHazi_nf2_*` (or `*_azi_nf2_*`) next to every
+  `*_BHazi_*` / `*_azi_*` export: `(azi + π) mod 2π`, NaNs kept,
+  header `AZICONV='NF2'`, originals never modified, each output
+  verified, refuses non-radian data. `--dry-run`, `-r`, `--overwrite`.
+* `tools/make_autodisambig_config.py` — turns an SST NF2 config into
+  its automatic-disambiguation version (`ambiguous_azimuth: true`,
+  `ambiguous: true`, `B_azi` → `_nf2_` files, new run paths, tabs
+  fixed). Converted versions of the pulled 13010 configs are in
+  `nf2_configs/autodisambig/`, each validated against NF2 v0.4.3's
+  `normalize_config` with a semantic diff showing only these changes.
+
 ## Quirks preserved on purpose (flagged, please verify once)
 
-- **Azimuth units in `build_b_vector`**: as in the notebook, the
-  disambiguated azimuth enters `sin(-Bazi)` / `cos(Bazi)` *without*
-  `deg2rad`, while the inclination is converted. If
-  `get_acute_angle` returns degrees this is likely a latent bug —
-  check before trusting the LRF vectors.
+- **Azimuth units in `build_b_vector`** — resolved: STiC stores `azi`
+  in radians (0…π, verified on the 0828 model; `sparsetools` does not
+  convert), so `sin(-Bazi)` / `cos(Bazi)` without `deg2rad` is
+  correct. The unit problem was in the disambiguation step instead
+  (see "Azimuth disambiguation options" above).
 - **Corner-extent axis order**: the notebook used `shape[1]` (ny) for
   the x-extent and `shape[2]` (nx) for the y-extent of the FOV corners.
   Harmless for the (square) 0828 FOV; the notebook calls

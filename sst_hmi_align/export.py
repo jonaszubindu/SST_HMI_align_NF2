@@ -68,15 +68,28 @@ def export_disambiguated_frame(model, hmi_cea_maps, hmi_cea_times,
     kk = closest_time_index(obstime, hmi_cea_times)
     hmi_cea = hmi_cea_maps[kk]
 
-    out = {}
-    for q in quantities:
-        data = getattr(model, q)[frame, :, :, height_index]
+    def to_cea(data):
         if template_map is not None:
             sst_map = Map(data, template_map.meta.copy())
         else:
             sst_map = build_sst_map(data, obstime, ref_coord, scale, crpix)
-        rep, mask = reproject_map_to_cea(sst_map, hmi_cea, scale_factor,
-                                         oversample=oversample)
+        return reproject_map_to_cea(sst_map, hmi_cea, scale_factor,
+                                    oversample=oversample)
+
+    out = {}
+    for q in quantities:
+        data = getattr(model, q)[frame, :, :, height_index]
+        if "azi" in q.lower():
+            # Angles must not be averaged directly: across the 0/2pi
+            # wrap the "exact" (area-weighted) reprojection averages
+            # e.g. 0.1 and 6.2 rad into ~pi, a REVERSED vector. Reproject
+            # the unit vector (cos, sin) and recombine instead.
+            rep_c, mask = to_cea(np.cos(data))
+            rep_s, _ = to_cea(np.sin(data))
+            rep = Map(np.mod(np.arctan2(rep_s.data, rep_c.data), 2 * np.pi),
+                      rep_c.meta)
+        else:
+            rep, mask = to_cea(data)
         out[q] = rep
         out["mask"] = mask   # identical for all quantities
 
