@@ -124,14 +124,24 @@ def disambiguate_azimuth(model, pixel_scale: float,
 
 def lrf_matrix(cfg) -> np.ndarray:
     """Gary & Hagyard (1989) eq. 1 rotation matrix image -> LRF, from
-    the cfg geometry (B, L, P; B0 from ``cfg.b0_angle_deg`` if present,
-    else 0 as in the original notebook)."""
+    the cfg geometry (B, L, P), with B0 = 0 as in the original notebook.
+
+    ``utils_fun_disambig.prep_transformation_grid_matrices`` reproduces
+    an independent sunpy-based transform exactly for B0 = 0, but is NOT
+    orthogonal for B0 != 0 (max |R R^T - I| = 0.045 at B0 = -2.53 deg),
+    i.e. its B0 terms contain a transcription error. Non-zero B0 is
+    therefore refused. Using B0 = 0 with the region's latitude relative
+    to disk centre costs < 1.5 deg for 2022-05-16 (tilt 0.21 deg, azimuth
+    spin -1.34 deg vs the exact geometry)."""
     from utils_fun_disambig import prep_transformation_grid_matrices
 
+    if getattr(cfg, "b0_angle_deg", 0.0) != 0.0:
+        raise ValueError("prep_transformation_grid_matrices is not a valid "
+                         "rotation for B0 != 0; keep b0_angle_deg = 0")
     B = np.deg2rad(cfg.b_angle_deg)
     L = np.deg2rad(cfg.l_angle_deg)
     P = np.deg2rad(cfg.p_angle_deg)
-    B0 = np.deg2rad(getattr(cfg, "b0_angle_deg", 0.0))
+    B0 = 0.0
     L0 = np.deg2rad(0.0)
     # Bc / Lc (map centre) = B / L, as in the original notebook
     R_eq1, _ = prep_transformation_grid_matrices(B, B0, B, L, L0, L, P)
