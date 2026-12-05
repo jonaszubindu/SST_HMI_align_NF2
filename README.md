@@ -171,6 +171,39 @@ azimuth spin −1.34°).
   `normalize_config` and a semantic diff against the originals. The
   hand-finished run configs (learned heights, masked-SHARP scheme) live
   in `nf2_configs/disambiguated/` (not versioned).
+* `tools/check_nf2_inputs.py` — preflight: input files exist, azimuth
+  convention/disambiguation headers, ambiguity flags, `meta_path`
+  checkpoints, and `Mm_per_pixel` vs the FITS pixel size (> 2 % off is a
+  problem).
+* `tools/check_nf2_geometry.py` — loads the boundaries of a config with
+  the *installed* NF2's own dataset classes and compares the SST position
+  with the FITS WCS (offset in HMI px), prints each layer's height in
+  true Mm and the masked-SHARP hole coverage. Needs ~8 GB RAM.
+* `tools/make_nf2_campaign.py` — writes the harmonized campaign `c1`
+  (16 configs: HMI-only/1/1.5/2/3-slice ladder at 08:28 + series, and
+  physics sensitivity runs at 08:37:37, plus a 2-config smoke test) and
+  `c1_jobs.sh`: `make <template>` builds the Slurm scripts from an
+  existing job script, `smoke` runs a ~10 min end-to-end test, `submit`
+  queues everything with `afterok` dependencies and is safe to re-run
+  (skips queued and COMPLETED runs, resubmits timed-out ones — NF2
+  resumes from `last.ckpt`). The validation copies of the SST layers use
+  a `slice` window around the footprint plus `coordinate_center`, so a
+  validation pass does not evaluate the 74 million mostly-NaN grid
+  points per layer.
+
+### NF2 pixel scale (`Mm_per_pixel`)
+
+The exports sit on the SHARP CEA grid (0.03° = 0.3644 Mm) or on a
+13.333× subdivision of it with the same outer edges (0.02733 Mm). The
+earlier configs used 0.6667 / 0.05 Mm: the right ratio, so the SST still
+lands on SHARP to within 0.005 HMI px (checked with NF2 v0.4.3's loader,
+which centres every dataset on its array centre). But NF2 converts every
+height given in Mm with this scale, so layer heights, height ranges and
+`z_range` ended up at 0.55× the intended physical value (an `z: 0.8` layer
+sat at 0.44 Mm), and output lengths/heights must be multiplied by 0.547.
+An NF2 *without* per-dataset centring would shift the SST by +0.46 HMI px
+in x and y (pixel centre 0 of both grids at coordinate 0) — check the
+installed version with `check_nf2_geometry.py`.
 
 ## Quirks preserved on purpose (flagged, please verify once)
 

@@ -10,6 +10,9 @@ the configs are relative to it):
   and, if disambiguated with disambiguate_hmi.py, carry DISAMB = 'HMI'
 * los_trv_azi datasets and boundary_los_trv_azi losses use the expected
   ambiguity flags (default: false, i.e. pre-disambiguated input)
+* Mm_per_pixel (x bin) matches the FITS pixel size (CEA CDELT2 in deg x
+  RSUN_REF; problem if off by more than 2%) — NF2 converts all heights
+  given in Mm (layer z, z_min/z_max, z_range) with it
 * series runs: the meta_path checkpoint exists (or will be produced by a
   first-frame config in the same check, which is then reported as
   "run first")
@@ -23,6 +26,7 @@ Usage
 """
 
 import argparse
+import math
 import os
 import sys
 
@@ -49,6 +53,13 @@ def header_of(path):
         return h[i].header
 
 
+def fits_mm_per_pixel(hdr):
+    """pixel size in Mm for a CEA map in degrees, else None"""
+    if "CEA" not in str(hdr.get("CTYPE2", "")) or str(hdr.get("CUNIT2", "deg")).lower() not in ("deg", "degree"):
+        return None
+    return abs(hdr["CDELT2"]) * math.pi / 180 * hdr.get("RSUN_REF", 6.96e8) / 1e6
+
+
 def check(cfg_path, expect_amb, produced_runs):
     cfg = yaml.safe_load(open(cfg_path))
     problems, notes, n_files = [], [], 0
@@ -58,11 +69,19 @@ def check(cfg_path, expect_amb, produced_runs):
     for ds in datasets:
         if ds.get("type") == "los_trv_azi" and ds.get("ambiguous_azimuth", False) != expect_amb:
             problems.append(f"{ds.get('id')}: ambiguous_azimuth = {ds.get('ambiguous_azimuth')}")
+        scale_checked = False
         for key, path in iter_file_entries(ds):
             n_files += 1
             if not os.path.exists(path):
                 problems.append(f"missing: {path}")
                 continue
+            if not scale_checked and "Mm_per_pixel" in ds:
+                scale_checked = True
+                true_mm = fits_mm_per_pixel(header_of(path))
+                cfg_mm = ds["Mm_per_pixel"] * ds.get("bin", 1)
+                if true_mm and abs(cfg_mm / true_mm - 1) > 0.02:
+                    problems.append(f"{ds.get('id')}: Mm_per_pixel {cfg_mm:g} but FITS pixel is "
+                                    f"{true_mm:.5g} Mm ({os.path.basename(path)})")
             if key == "B_azi":
                 h = header_of(path)
                 if str(h.get("AZICONV", "")).upper() != "NF2":
