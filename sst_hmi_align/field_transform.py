@@ -138,6 +138,12 @@ def lrf_matrix(cfg) -> np.ndarray:
     if getattr(cfg, "b0_angle_deg", 0.0) != 0.0:
         raise ValueError("prep_transformation_grid_matrices is not a valid "
                          "rotation for B0 != 0; keep b0_angle_deg = 0")
+    if cfg.p_angle_deg != 0.0:
+        # also not orthogonal for P != 0 with B0 = 0
+        # (max |R R^T - I| = 0.029 at P = 1 deg, 0.086 at P = 3 deg)
+        raise ValueError("prep_transformation_grid_matrices is not a valid "
+                         "rotation for P != 0; the SST maps are north-up "
+                         "helioprojective, so P = 0 is the correct value")
     B = np.deg2rad(cfg.b_angle_deg)
     L = np.deg2rad(cfg.l_angle_deg)
     P = np.deg2rad(cfg.p_angle_deg)

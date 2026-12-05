@@ -23,10 +23,12 @@ written to a NEW file next to the original (``_BHazi_`` ->
 modified. NaNs (outside the SST footprint) stay NaN. Converted files
 carry ``AZICONV = 'NF2'`` in the header and are skipped on re-runs.
 
-With NF2 automatic disambiguation (``ambiguous: true`` on the
-``boundary_los_trv_azi`` loss) only the azimuth *axis* enters the loss,
-so the sign convention no longer matters for training — converting is
-still what makes NF2's plots/callbacks and any non-ambiguous run right.
+This converts the CONVENTION only; the 180-degree choice inside the file
+is unchanged. To also re-resolve the ambiguity against HMI use
+disambiguate_hmi.py (which writes *_BHazi_nf2_* itself). NF2 should be
+run with ``ambiguous: false``: its Cartesian ambiguous mode flips only
+the local horizontal field, which is the real ambiguity only at disk
+centre.
 
 Only numpy + astropy are needed (runs on the cluster as is).
 

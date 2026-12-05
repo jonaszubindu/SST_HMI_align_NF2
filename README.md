@@ -126,30 +126,51 @@ are now reprojected as (cos, sin) pairs — the old direct reprojection
 averaged angles across the 0/2π wrap into reversed values (~0.2 % of
 pixels).
 
-**NF2 settings.** `nf2_configs/nf2_13010_1.5slice_first_v03_autodisambig.yaml`
-lets NF2 disambiguate during the extrapolation: `ambiguous_azimuth:
-true` on the SST boundary and `ambiguous: true` on the
-`boundary_los_trv_azi` loss (the loss then only compares the axis of
-the transverse field; the sign comes from the disambiguated SHARP layer
-at z = 0 plus force-free continuity), plus a `los_trv_azi_boundary`
-callback with the matching `data.validation` entry. Validated with NF2
-v0.4.3's `normalize_config`. To use pre-disambiguated data instead,
-export with `method="hmi"` and set both flags to `false` — `B_azi`
-must then be the `*_BHazi_nf2_*` file.
+**NF2 settings: pre-disambiguated input, `ambiguous: false`.** The
+180° ambiguity lives in the line-of-sight frame: the measurement fixes
+B_LOS and the *axis* of the image-plane transverse field, and the two
+allowed solutions differ by flipping that transverse component. Off
+disk centre they differ in **all** local components (2022-05-16 at
+34.7°: median |ΔB_z| ≈ 400 G where B_trv > 300 G). NF2's Cartesian
+`ambiguous: true` mode only flips the local horizontal field with B_z
+fixed — exact only at disk centre — and NF2 has per-pixel LOS
+transforms only in spherical geometry. So the ambiguity is resolved
+*before* NF2 (pipeline `method="hmi"` or `tools/disambiguate_hmi.py`)
+and the configs use `ambiguous_azimuth: false` / `ambiguous: false`
+with the `*_BHazi_nf2_*` files.
+
+**Gary & Hagyard matrix.** `utils_fun_disambig.prep_transformation_grid_matrices`
+reproduces an independent sunpy-based transform exactly for B0 = 0 and
+P = 0, but is not a rotation otherwise (max |RRᵀ − I| = 0.045 at
+B0 = −2.53°, 0.086 at P = 3°). `lrf_matrix()` refuses non-zero B0 / P;
+for 2022-05-16 the B0 = 0 simplification costs < 1.5° (tilt 0.21°,
+azimuth spin −1.34°).
 
 ### Fixing existing exports and NF2 configs (`tools/`)
 
+* `tools/disambiguate_hmi.py` — re-disambiguates existing exports
+  (`*_BHln_` / `*_BHho_` / `*_BHazi(_nf2)_`) against the raw SHARP CEA
+  vector field: per pixel back to the LOS frame with the export's G&H
+  matrix, build the second allowed solution, keep the one closer to HMI,
+  write all three quantities (+ `DISAMB='HMI'`, HISTORY) to a new
+  folder. Verified on frame 0 / ltau 20: 8 % of strong-field pixels
+  flipped, vs HMI 68 %/3 % → 71 %/0 % (aligned/reversed), idempotent,
+  98.9 % same direction as the pipeline's `"hmi"` method from raw STiC.
+  Needs the *unmasked* SHARP; cannot repair the ~0.2 % old wrap pixels.
 * `tools/fix_azi_for_nf2.py` — standalone (numpy + astropy), runs on
   the cluster. Writes `*_BHazi_nf2_*` (or `*_azi_nf2_*`) next to every
   `*_BHazi_*` / `*_azi_*` export: `(azi + π) mod 2π`, NaNs kept,
   header `AZICONV='NF2'`, originals never modified, each output
   verified, refuses non-radian data. `--dry-run`, `-r`, `--overwrite`.
-* `tools/make_autodisambig_config.py` — turns an SST NF2 config into
-  its automatic-disambiguation version (`ambiguous_azimuth: true`,
-  `ambiguous: true`, `B_azi` → `_nf2_` files, new run paths, tabs
-  fixed). Converted versions of the pulled 13010 configs are in
-  `nf2_configs/autodisambig/`, each validated against NF2 v0.4.3's
-  `normalize_config` with a semantic diff showing only these changes.
+  Converts the convention only — it does not change the disambiguation.
+* `tools/make_disambiguated_config.py` — turns an SST NF2 config into
+  its pre-disambiguated-input version (`ambiguous_azimuth` /
+  `ambiguous: false`, `B_azi` → `_nf2_`, SST folder → `sst_obs_hmi`,
+  `_disambiguated` run paths, tabs fixed); refuses configs using the old
+  line-of-sight `*_azi_` exports. Validated with NF2 v0.4.3's
+  `normalize_config` and a semantic diff against the originals. The
+  hand-finished run configs (learned heights, masked-SHARP scheme) live
+  in `nf2_configs/disambiguated/` (not versioned).
 
 ## Quirks preserved on purpose (flagged, please verify once)
 
