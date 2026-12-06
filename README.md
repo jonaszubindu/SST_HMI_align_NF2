@@ -186,10 +186,29 @@ azimuth spin −1.34°).
   existing job script, `smoke` runs a ~10 min end-to-end test, `submit`
   queues everything with `afterok` dependencies and is safe to re-run
   (skips queued and COMPLETED runs, resubmits timed-out ones — NF2
-  resumes from `last.ckpt`). The validation copies of the SST layers use
-  a `slice` window around the footprint plus `coordinate_center`, so a
-  validation pass does not evaluate the 74 million mostly-NaN grid
-  points per layer.
+  resumes from `last.ckpt`).
+
+### NF2 dataset order and SST window
+
+NF2 takes the potential top/side boundary, the grid scale and (in series
+runs) the name of every step's output file from the **first** entry of
+`data.boundaries`. With an SST layer first (as in the earlier configs)
+the potential boundary is computed from the SST footprint alone, on the
+74-million-pixel export grid with zeros outside the footprint: wrong
+(the rest of the active region is ignored) and very expensive. The
+campaign configs therefore
+
+* put the complete, unmasked SHARP first (`sharp_full`, no loss attached,
+  when the fitted SHARP is the masked one),
+* give that dataset one link name per frame in series runs
+  (`hmi_obs_frames/frame_NN.*`, created by `c1_jobs.sh make`), because
+  frames 1-10 share one SHARP file and would otherwise overwrite each
+  other's output,
+* read the SST layers through a `slice` window around the footprint plus
+  `coordinate_center` (NF2 centres each dataset on its own array).
+
+`check_nf2_inputs.py` flags finite pixels outside a window and repeated
+first-dataset file names.
 
 ### NF2 pixel scale (`Mm_per_pixel`)
 

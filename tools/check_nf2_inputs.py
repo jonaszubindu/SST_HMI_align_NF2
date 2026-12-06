@@ -13,6 +13,10 @@ the configs are relative to it):
 * Mm_per_pixel (x bin) matches the FITS pixel size (CEA CDELT2 in deg x
   RSUN_REF; problem if off by more than 2%) — NF2 converts all heights
   given in Mm (layer z, z_min/z_max, z_range) with it
+* datasets read through a ``slice`` window: no finite pixel of the B_los
+  file lies outside the window (data would be silently dropped)
+* series runs: the first boundary dataset has a distinct file name per
+  frame (NF2 names each step's output after it)
 * series runs: the meta_path checkpoint exists (or will be produced by a
   first-frame config in the same check, which is then reported as
   "run first")
@@ -60,6 +64,23 @@ def fits_mm_per_pixel(hdr):
     return abs(hdr["CDELT2"]) * math.pi / 180 * hdr.get("RSUN_REF", 6.96e8) / 1e6
 
 
+_outside_cache = {}
+
+
+def finite_outside(path, window):
+    """number of finite pixels outside [row0, row1, col0, col1]"""
+    key = (os.path.realpath(path), tuple(window))
+    if key not in _outside_cache:
+        import numpy as np
+        r0, r1, c0, c1 = window
+        with fits.open(path, memmap=True) as h:
+            d = next(x.data for x in h if x.data is not None)
+            n = sum(int(np.isfinite(part).sum()) for part in
+                    (d[:r0], d[r1:], d[r0:r1, :c0], d[r0:r1, c1:]))
+        _outside_cache[key] = n
+    return _outside_cache[key]
+
+
 def check(cfg_path, expect_amb, produced_runs):
     cfg = yaml.safe_load(open(cfg_path))
     problems, notes, n_files = [], [], 0
@@ -75,6 +96,11 @@ def check(cfg_path, expect_amb, produced_runs):
             if not os.path.exists(path):
                 problems.append(f"missing: {path}")
                 continue
+            if key == "B_los" and ds.get("slice"):
+                n_out = finite_outside(path, ds["slice"])
+                if n_out:
+                    problems.append(f"{ds.get('id')}: {n_out} finite pixels outside the slice window "
+                                    f"({os.path.basename(path)})")
             if not scale_checked and "Mm_per_pixel" in ds:
                 scale_checked = True
                 true_mm = fits_mm_per_pixel(header_of(path))
@@ -88,6 +114,13 @@ def check(cfg_path, expect_amb, produced_runs):
                     problems.append(f"azimuth not in NF2 convention (no AZICONV='NF2'): {path}")
                 if str(h.get("DISAMB", "")).upper() != "HMI":
                     notes.append(f"azimuth not HMI-disambiguated (no DISAMB='HMI'): {os.path.basename(path)}")
+
+    first = (data.get("boundaries") or [{}])[0]
+    if isinstance(first.get("files"), list) and len(first["files"]) > 1:
+        names = [os.path.basename(next(iter(f.values()))) for f in first["files"]]
+        if len(set(names)) < len(names):
+            problems.append(f"{first.get('id')}: first boundary dataset repeats file names across frames "
+                            f"- NF2 would write several frames to the same output file")
 
     for loss in cfg.get("losses", []):
         if loss.get("type") == "boundary_los_trv_azi" and loss.get("ambiguous", False) != expect_amb:

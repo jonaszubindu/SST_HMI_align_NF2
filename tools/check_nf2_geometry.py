@@ -104,6 +104,9 @@ def check(cfg_path, classes, n_sample):
     cfg_mm = dx * mm_per_ds
     scale = true_mm / cfg_mm                       # config Mm -> true Mm
     sharp_bz = fits.getdata(ref_files["Br"])
+    for d in bounds:                               # masked SHARP (hole) if there is one
+        if d["type"] == "fits" and np.isnan(fits.getdata(first_files(d)["Br"])).any():
+            sharp_bz = fits.getdata(first_files(d)["Br"])
     print(f"  SHARP {ref['id']}: NF2 pixel {cfg_mm:.4f} Mm, WCS {true_mm:.4f} Mm"
           f" -> config heights x {scale:.3f} = true Mm")
     if abs(scale - 1) > 0.02:

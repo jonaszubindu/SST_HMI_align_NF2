@@ -68,20 +68,21 @@ SST_MM = round(SHARP_MM / (0.03 / 0.00225), 7)   # 0.0273319
 N_FRAMES = 11
 FRAME_TIME = {0: "08:28:39", 10: "08:37:37"}
 
-# SST export grid (SHARP 929 x 447 subdivided 13.333x) and the window used
-# for the VALIDATION copies of the SST layers: [row0, row1, col0, col1]
-# around the SST footprint (rows 2291-3160, cols 6876-7997) + ~100 px.
-# Validation keeps NaN pixels, so without the window every validation pass
-# would evaluate and plot 3 x 74 million grid points.
+# SST export grid (SHARP 929 x 447 subdivided 13.333x) and the window read
+# from it: [row0, row1, col0, col1] around the SST footprint (rows
+# 2291-3160, cols 6876-7997) + ~100 px. The exports are 74-million-pixel
+# grids that are NaN outside the footprint; without the window NF2 loads,
+# plots and (in validation) evaluates all of it for every layer.
+# check_nf2_inputs.py verifies that no finite pixel lies outside the window.
 SST_NX, SST_NY = 12386, 5960
-VAL_SLICE = [2190, 3262, 6776, 8098]
+SST_WINDOW = [2190, 3262, 6776, 8098]
 
 
-def val_center():
-    """NF2 centres each dataset on its own array; a sliced copy must be put
-    back with coordinate_center = offset of the window centre from the
+def window_center():
+    """NF2 centres each dataset on its own array; a windowed dataset must be
+    put back with coordinate_center = offset of the window centre from the
     full-grid centre, in Mm ([x, y]; x = columns)."""
-    r0, r1, c0, c1 = VAL_SLICE
+    r0, r1, c0, c1 = SST_WINDOW
     return [round(((c0 + c1 - 1) / 2 - (SST_NX - 1) / 2) * SST_MM, 6),
             round(((r0 + r1 - 1) / 2 - (SST_NY - 1) / 2) * SST_MM, 6)]
 
@@ -111,6 +112,28 @@ def sharp_files(frame, kind):
     return {c: f.format(s, c) for c in ("Br", "Bt", "Bp")}
 
 
+LINK_DIR = "hmi_obs_frames"
+
+
+def sharp_frame_links(frame):
+    """Per-frame link names for the raw SHARP (created by c1_jobs.sh make).
+    NF2 names every series output <id>.nf2 with the id taken from the Br
+    file name of the FIRST boundary dataset; frames 1-10 share one SHARP
+    file, so without unique names they would overwrite each other."""
+    return {c: f"./{LINK_DIR}/frame_{frame:02d}.{c}.fits" for c in ("Br", "Bt", "Bp")}
+
+
+def series_id(files):
+    """NF2's nf2.loader.cartesian._series_id rule"""
+    stem = os.path.basename(files.get("Br") or files.get("B_los") or next(iter(files.values())))
+    stem = stem[:-5] if stem.endswith(".fits") else stem
+    for suffix in (".Br", ".Bt", ".Bp", ".B_los", ".B_trv", ".B_azi",
+                   "_Br", "_Bt", "_Bp", "_B_los", "_B_trv", "_B_azi"):
+        if stem.endswith(suffix):
+            return stem[:-len(suffix)]
+    return stem
+
+
 def sst_files(frame, layer, sst_dir):
     f = "./{}/obs_0828_timerange{}:{}_ltau_{}_{}_REPROJECTED_TO_HMI_CEA.fits"
     return {"B_los": f.format(sst_dir, frame, frame + 1, layer, "BHln"),
@@ -127,6 +150,8 @@ def sst_dataset(layer, frames, sst_dir, heights, fixed, series):
         ds["height_mapping"] = {"z": z} if fixed else {"z": z, "z_min": z_min, "z_max": z_max}
     ds["ambiguous_azimuth"] = False
     ds["load_map"] = False
+    ds["slice"] = list(SST_WINDOW)          # footprint window, see SST_WINDOW
+    ds["coordinate_center"] = window_center()
     if series:
         ds["files"] = [sst_files(f, layer, sst_dir) for f in frames]
     else:
@@ -144,11 +169,29 @@ def build(name, scheme, frame=None, series=False, sst_dir="sst_obs_hmi",
     learned = [] if fixed else [l for l in layers if hmap[l] is not None]
     sst = [sst_dataset(l, frames, sst_dir, hmap, fixed, series) for l in layers]
 
-    sharp = {"id": "sharp", "type": "fits", "Mm_per_pixel": SHARP_MM, "load_map": False}
-    if series:
-        sharp["files"] = [sharp_files(f, sharp_kind) for f in frames]
+    def sharp_ds(ds_id, kind, first=False):
+        ds = {"id": ds_id, "type": "fits", "Mm_per_pixel": SHARP_MM, "load_map": False}
+        if series:        # first dataset: per-frame link names (see sharp_frame_links)
+            ds["files"] = [sharp_frame_links(f) if first else sharp_files(f, kind)
+                           for f in frames]
+        else:
+            ds["fits_path"] = sharp_files(frame, kind)
+        return ds
+
+    # NF2 computes the potential top/side boundary (and the grid scale) from
+    # the FIRST boundary dataset, so that must be the complete SHARP map.
+    #   raw schemes:    [sharp (raw, fitted), SST layers]
+    #   masked schemes: [sharp_full (raw, NO loss: reference only),
+    #                    SST layers, sharp (masked, fitted)]
+    sharp = sharp_ds("sharp", sharp_kind, first=sharp_kind == "raw")
+    if sharp_kind == "raw":
+        boundaries = [sharp] + sst
     else:
-        sharp["fits_path"] = sharp_files(frame, sharp_kind)
+        ref = sharp_ds("sharp_full", "raw", first=True)
+        ref["batch_size"] = 512             # evaluated but not fitted
+        boundaries = [ref] + sst + [sharp]
+    for ds in sst + [sharp]:                # 8192 shared by the fitted datasets
+        ds["batch_size"] = 8192 // (len(sst) + 1)
 
     run = f"./{PREFIX}{name}"
     cfg = {"path": run, "work_path": run}
@@ -156,15 +199,17 @@ def build(name, scheme, frame=None, series=False, sst_dir="sst_obs_hmi",
         cfg["meta_path"] = f"./{PREFIX}{meta or scheme + '_f00'}/last.ckpt"
     cfg["logging"] = {"project": "AR 13010", "name": PREFIX + name}
 
-    data = {"geometry": "cartesian", "boundaries": sst + [sharp]}
+    if series:            # guard: one distinct output name per frame
+        ids = [series_id(f) for f in boundaries[0]["files"]]
+        assert len(set(ids)) == len(frames), f"series step ids not unique: {ids}"
+    data = {"geometry": "cartesian", "boundaries": boundaries}
     if series:
         data["validation"] = [{"id": "sharp_valid", "type": "fits",
                                "Mm_per_pixel": SHARP_MM, "load_map": False,
                                "batch_size": 4096,
                                "fits_path": sharp_files(0, sharp_kind)}]
     else:
-        data["validation"] = ([dict(d, slice=list(VAL_SLICE), coordinate_center=val_center())
-                               for d in sst]
+        data["validation"] = ([{k: v for k, v in d.items() if k != "batch_size"} for d in sst]
                               + [{"id": "cube", "type": "cube"},
                                  {"id": "slices", "type": "slices"}])
     data["sampler"] = {"type": "height", "batch_size": 16384}
@@ -250,7 +295,12 @@ def header(name, purpose, cfg, series):
              f"# run from the NF2 run directory: python -m {first} --config {CFG_DIR}/{PREFIX}{name}.yaml",
              f"# Mm_per_pixel from the FITS WCS: SHARP {SHARP_MM}, SST {SST_MM} (13.333x subgrid,",
              "#   same outer edges; NF2 v0.4.3 centres each dataset, so SST and SHARP line up)",
-             "# SST azimuth: *_BHazi_nf2_* (NF2 convention), pre-disambiguated -> ambiguous false"]
+             "# SST azimuth: *_BHazi_nf2_* (NF2 convention), pre-disambiguated -> ambiguous false",
+             "# first boundary = complete SHARP: NF2 takes the potential top/side boundary from it",
+             "# SST layers are read through a window around the footprint (slice + coordinate_center)"]
+    if series:
+        lines.append(f"# first dataset uses ./{LINK_DIR}/frame_NN.* links (c1_jobs.sh make): NF2 names")
+        lines.append("#   each step's output after that file -> frame_00.nf2 ... frame_10.nf2")
     if series:
         lines.append("# SHARP per frame: frame 0 -> 08:24, frames 1-10 -> 08:36 TAI")
     return "\n".join(lines) + "\n"
@@ -307,6 +357,18 @@ case "${{1:-}}" in
     if grep -Eq '^#SBATCH (--ntasks|--ntasks-per-node|--gpus|--gpus-per-node|--gpus-per-task)=([2-9]|[1-9][0-9])' "$T"; then
       echo "WARNING: template asks for >1 task/GPU; with gpu:h100:1 set those to 1 as well"
     fi
+    # per-frame names for the raw SHARP (frame 0 -> 08:24, 1-10 -> 08:36):
+    # NF2 names each series output after the first dataset's file
+    mkdir -p {link_dir}
+    for f in $(seq -w 0 {last_frame}); do
+      if [ "$f" = 00 ]; then s=082400; else s=083600; fi
+      for c in Br Bt Bp; do
+        src="hmi_obs/hmi.sharp_cea_720s.8229.20220516_${{s}}_TAI.$c.fits"
+        [ -f "$src" ] || {{ echo "missing $src"; exit 1; }}
+        ln -sfn "../$src" "{link_dir}/frame_$f.$c.fits"
+      done
+    done
+    echo "  {link_dir}/: $(ls {link_dir} | wc -l) links"
     for r in $FIRST; do mk "$r" nf2.extrapolate "$T"; done
     for rd in $SERIES; do mk "${{rd%%:*}}" nf2.extrapolate_series "$T"; done
     mk c1_smoke_f00 nf2.extrapolate "$T" 01:00:00
@@ -385,7 +447,8 @@ def main(argv=None):
     for name, scheme, kw, purpose in SMOKE:
         n_valid += write_config(a.out_dir, name, scheme, kw, purpose)[1]
 
-    jobs = JOBS_SH.format(cfg_dir=CFG_DIR, first=" ".join(first),
+    jobs = JOBS_SH.format(cfg_dir=CFG_DIR, link_dir=LINK_DIR, last_frame=N_FRAMES - 1,
+                          first=" ".join(first),
                           series=" ".join(f"{k}:{v}" for k, v in series.items()))
     path = os.path.join(a.out_dir, "c1_jobs.sh")
     open(path, "w").write(jobs)
