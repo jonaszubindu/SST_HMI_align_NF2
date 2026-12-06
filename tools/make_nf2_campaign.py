@@ -66,6 +66,7 @@ CFG_DIR = "nf2_c1"                       # folder name on the cluster
 SHARP_MM = 0.364425                      # 0.03 deg * pi/180 * 696 Mm
 SST_MM = round(SHARP_MM / (0.03 / 0.00225), 7)   # 0.0273319
 N_FRAMES = 11
+N_CPUS = 16                              # --cpus-per-task of the job scripts
 FRAME_TIME = {0: "08:28:39", 10: "08:37:37"}
 
 # SST export grid (SHARP 929 x 447 subdivided 13.333x) and the window read
@@ -214,7 +215,10 @@ def build(name, scheme, frame=None, series=False, sst_dir="sst_obs_hmi",
                                  {"id": "slices", "type": "slices"}])
     data["sampler"] = {"type": "height", "batch_size": 16384}
     data["potential_boundary"] = {"id": "potential", "type": "potential", "strides": 4}
-    data["num_workers"] = 16
+    # NF2 starts num_workers processes for EVERY dataset (boundaries + random
+    # + potential). 16 each gave 112 workers and "Too many open files";
+    # keep the total within the 16 CPUs of the job.
+    data["num_workers"] = max(2, N_CPUS // (len(boundaries) + 2))
     data["iterations"] = iterations
     data["z_range"] = [0, 100]
     cfg["data"] = data
@@ -334,14 +338,19 @@ SERIES="{series}"          # run:first-frame-run it starts from
 
 mk() {{  # $1 run, $2 module, $3 template, $4 optional time limit
   local out="jobs_$1.sh"
-  sed -E -e "s|^srun .*$|srun python -m $2 --config $CFG_DIR/$1.yaml|" \
+  awk -v cmd="srun python -m $2 --config $CFG_DIR/$1.yaml" '
+      /^ulimit -n / {{ next }}
+      /^srun / {{ print "ulimit -n \"$(ulimit -Hn)\" 2>/dev/null || true   # open-file limit for the DataLoader workers"
+                 print cmd; next }}
+      {{ print }}' "$3" |
+  sed -E \
          -e "s|^#SBATCH --job-name=.*|#SBATCH --job-name=$1|" \
          -e "s|^#SBATCH -J .*|#SBATCH -J $1|" \
          -e "s|^#SBATCH --output=.*|#SBATCH --output=%x_%j.out|" \
          -e "s|^#SBATCH --error=.*|#SBATCH --error=%x_%j.err|" \
          -e "s|^#SBATCH --gres=gpu:h100:[0-9]+|#SBATCH --gres=gpu:h100:1|" \
          ${{4:+-e "s|^#SBATCH --time=.*|#SBATCH --time=$4|"}} \
-         "$3" > "$out"
+         > "$out"
   echo "  $out -> $(grep '^srun ' "$out")"
 }}
 queued() {{ squeue -u "$USER" -h -n "$1" -o %i | head -n 1; }}
@@ -351,6 +360,7 @@ state()  {{ sacct -X -n -u "$USER" --name="$1" -S now-60days -o State 2>/dev/nul
 case "${{1:-}}" in
   make)
     T="${{2:?give an existing job script as template}}"
+    case "$(basename "$T")" in jobs_c1_*) echo "use one of your own job scripts as template, not a generated jobs_c1_* file"; exit 1;; esac
     n=$(grep -c '^srun ' "$T" || true)
     [ "$n" = 1 ] || {{ echo "template must have exactly one uncommented 'srun' line (has $n)"; exit 1; }}
     echo "template SBATCH lines:"; grep '^#SBATCH' "$T" | sed 's/^/  /'
@@ -377,7 +387,7 @@ case "${{1:-}}" in
   smoke)
     rm -rf ./c1_smoke_f00 ./c1_smoke_series
     j=$(sbatch --parsable jobs_c1_smoke_f00.sh); echo "c1_smoke_f00: $j"
-    k=$(sbatch --parsable --dependency=afterok:$j jobs_c1_smoke_series.sh); echo "c1_smoke_series: $k (after $j)"
+    k=$(sbatch --parsable --dependency=afterok:$j --kill-on-invalid-dep=yes jobs_c1_smoke_series.sh); echo "c1_smoke_series: $k (after $j)"
     echo "passed when both jobs are COMPLETED:  sacct -X -j $j,$k -o JobName%20,State,Elapsed"
     ;;
   submit)
@@ -403,7 +413,7 @@ case "${{1:-}}" in
       if [ -n "$j" ]; then echo "$r: already queued ($j)"
       elif [ "$(state "$r")" = COMPLETED ]; then echo "$r: completed, not resubmitted"
       elif [ "$dj" = done ]; then j=$(sbatch --parsable "jobs_$r.sh"); echo "$r: $j ($dep completed)"
-      else j=$(sbatch --parsable --dependency=afterok:$dj "jobs_$r.sh"); echo "$r: $j (after $dep $dj)"; fi
+      else j=$(sbatch --parsable --dependency=afterok:$dj --kill-on-invalid-dep=yes "jobs_$r.sh"); echo "$r: $j (after $dep $dj)"; fi
     done
     ;;
   *) echo "usage: bash $0 make <template_job.sh> | smoke | submit"; exit 1 ;;
