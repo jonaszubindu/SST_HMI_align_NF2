@@ -186,7 +186,141 @@ azimuth spin −1.34°).
   existing job script, `smoke` runs a ~10 min end-to-end test, `submit`
   queues everything with `afterok` dependencies and is safe to re-run
   (skips queued and COMPLETED runs, resubmits timed-out ones — NF2
-  resumes from `last.ckpt`).
+  resumes from `last.ckpt`). `--campaign c2` writes the reruns (see
+  below) into `nf2_c2/` with `c2_jobs.sh`.
+* `tools/export_me_wfa.py`, `tools/check_sst_layers.py` — NF2 layers
+  from Milne-Eddington and weak-field maps (campaigns c3 – c6) and their
+  comparison with HMI, see "Campaigns c3 – c6" below.
+* `tools/crop_sst_window.py` — cuts the SST exports to the window the
+  campaign reads (~6 MB instead of ~590 MB per file) for local checks.
+* `tools/nf2_quality.py`, `tools/nf2_quality_table.py` — quality checks
+  of finished runs from the `.nf2` files: fit per SST layer, smallest
+  reproduced scale, learned heights, HMI fit, layers the run was not
+  trained on, θ_J per height band, and a PASS/FAIL line per run against
+  the acceptance limits in `nf2_quality_table.py`.
+
+### Campaign c2 (reruns after the c1 quality checks)
+
+What the c1 checks showed and what c2 changes:
+
+| c1 finding | c2 setting |
+|---|---|
+| chromospheric layer went to whatever upper limit it was given (1.6 Mm, 2.9 of 3.0 Mm) | layer 20 (log τ −4.39) learned in 0.5–1.0 Mm, start 0.7; FALC: log τ −4 / −4.39 / −4.5 / −5 lie 0.60 / 0.69 / 0.72 / 1.00 Mm above log τ +0.19. Control with the layer fixed at 0.7 Mm |
+| θ_J 35–50° with force-free weight 1e-3, fit too poor with 1e-2 | baseline 3e-3; 1e-3 and 1e-2 repeated at 08:37:37 with the new heights |
+| series drifted away from HMI and from force-freeness (SST 5.0, potential boundary 1.0) | series use the first-frame weights (SST 1.0, potential boundary 10); from-scratch controls at frames 5 and 10 |
+| middle layer (36): 77 % of its variance is a fixed mix of layers 58 and 20, NF2 could not place it in height, it raised θ_J | left out of the baseline (2slice), used as an independent test (`heldout` in the quality check); one control run keeps it in 0.25–0.5 Mm |
+| 1.5slice (HMI photosphere + SST chromosphere) | dropped |
+
+The STiC profiles are two straight lines in log τ for B∥ and B⊥ (nodes
+at log τ −6.8, −2.46, +2.0) and one straight line for the azimuth, so
+the three exported layers already hold everything the inversion
+returned; further height cuts would be exact linear combinations.
+
+### Campaigns c3 – c6: Milne-Eddington + weak-field layers
+
+At HMI resolution the STiC field is the outlier: at log τ +0.19 its
+vertical field is 0.73× HMI's and its horizontal field 0.63×, with 15 %
+of the strong pixels pointing more than 90° away from HMI (frame 0); at
+log τ −4.39 its line-of-sight field is 0.2× the weak-field value. The
+Milne-Eddington maps agree with HMI (table below). c3 – c6 therefore use
+other SST layers, with the settings of c2:
+
+| layer | source | height |
+|---|---|---|
+| `me` | Milne-Eddington, Fe I 6302 | z = 0, with HMI |
+| `wfam` | weak field, Ca II 8542 core (neural-field version, wing mask), only where the field stands out of the noise | learned in 0.5–1.0 Mm, start 0.7 (log τ −4 … −5) |
+| `wfa` | the same, complete map (control run `2slice_f00_wfafull`) | as `wfam` |
+
+| campaign | series | frames | ME maps | inputs | runs |
+|---|---|---|---|---|---|
+| c3 | 08:28:39 – 08:37:37 | 11 | `me_invert.py` scans (full field of view, registered) | `sst_mewfa/` | 12, superseded by c4 |
+| c4 | 08:28:39 – 08:37:37 | 11 | pyMilne maps of the STiC pre-processing | `sst_mewfa2/` | 12 |
+| c5 | 08:39:25 – 08:48:24 | 20 | same | `sst_mewfa2/` | 6 |
+| c6 | 12:19:48, 12:21:42 | 2 | same | `sst_mewfa2/` | 6 |
+
+c4 – c6 use one inversion for all three series: the pyMilne maps
+`Milne_out/modelout_prepped_dataobs_<series>_*_FRAME_<k>.fits`
+((400, 400, 9): B, inclination, azimuth, …), which are already on the
+weak-field grid, so no registration is needed (`--me-grid`). Against the
+`me_invert.py` maps at 08:28: B_los correlation 0.987 (slope 0.87),
+B_trv ratio 1.02, azimuth offset −0.5°, same grid within 0.25 px.
+
+Layers averaged to the HMI pixels against the SHARP field
+(`tools/check_sst_layers.py`, median over the frames; Bh and direction
+for HMI |B| > 300 G):
+
+| | layer | corr x/y/z | Bz slope | Bh ratio | direction | > 90° apart |
+|---|---|---|---|---|---|---|
+| 08:28 (c3 maps) | `me` | 0.83/0.94/0.94 | 1.14 | 0.92 | | 4.7 % |
+| 08:28 | `me` | 0.86/0.94/0.94 | 1.07 | 1.00 | 11° | 3.4 % |
+| | `wfam` | 0.55/0.79/0.77 | 0.56 | 1.21 | 24° | 4.8 % |
+| 08:39 | `me` | 0.85/0.95/0.94 | 1.06 | 0.99 | 10° | 3.9 % |
+| | `wfam` | 0.52/0.76/0.75 | 0.55 | 1.19 | 23° | 5.4 % |
+| 12:16 | `me` | 0.88/0.94/0.94 | 1.02 | 1.00 | 12° | 5.5 % |
+| | `wfam` | 0.70/0.32/0.80 | 0.66 | 1.19 | 35° | 23.4 % |
+
+The weak-field transverse field has a floor of 620–690 G (its median
+where the photosphere has no field), which also leaks into the local
+vertical component at μ = 0.83. `wfam` keeps the connected region where
+the series-median of the smoothed transverse or line-of-sight field
+exceeds 1.3× that level (23 % of the field of view at 08:28, 26 % at
+08:39, 13 % at 12:16; one mask per series); NF2 drops the NaN pixels.
+Nothing is rescaled.
+
+The floor is not only noise: in pixels without photospheric field the
+weak-field azimuth has a preferred direction, 118–137° in both morning
+series and 177–11° at 12:16 (coherence 0.2–0.55). At 12:16 the
+weak-field azimuth also agrees much less with the ME azimuth (coherence
+0.26–0.31 instead of 0.55–0.60, same sense, no offset) and with HMI
+(table). The 12:16 chromospheric direction is therefore the least
+certain input; the `1slice` runs of c6 do not use it.
+
+```
+M=output/me_wfa/Milne_out/modelout_prepped_dataobs
+W=output/me_wfa/neuralfield_wfa_out_mask2/wfa_obs
+S=pixel_sel_FULL_FOV_no_CHROMIS_FULL_LEN_RECALIBRATED_FRAME
+python tools/export_me_wfa.py --tag obs_0828 --me-grid "${M}_0828_${S}_{frame}.fits" \
+    --wfa "${W}_0828_${S}_{frame}_mask2.fits" --times-file output/me_wfa/crisp_times_array_0828.npz \
+    --window 2190 3262 6776 8098 --out-dir output/nf2_me_wfa/sst_mewfa2
+python tools/export_me_wfa.py --tag obs_0839 --me-grid "${M}_0839_${S}_{frame}.fits" \
+    --wfa "${W}_0839_${S}_{frame}_mask2.fits" --times-file output/me_wfa/crisp_times_array_0839.npz \
+    --window auto --out-dir output/nf2_me_wfa/sst_mewfa2
+python tools/export_me_wfa.py --tag obs_1216 --me-grid "${M}_1216_${S}_{frame}.fits" \
+    --wfa "${W}_1216_${S}_{frame}_mask2.fits" --times-file output/me_wfa/crisp_times_array_1216.npz \
+    --window auto --l-angle -29.7 --out-dir output/nf2_me_wfa/sst_mewfa2
+python tools/check_sst_layers.py output/nf2_me_wfa/sst_mewfa2/obs_0839_layers.json --hmi downloads
+python tools/make_nf2_campaign.py --campaign c5 -o nf2_configs/campaign_c5      # c4, c6 alike
+```
+
+`export_me_wfa.py` puts the ME maps on the weak-field grid (`--me-grid`:
+already there; `--me-dir`: registers the `me_invert.py` full field of
+view, 0828: scale 0.7796, rotation 0.25°), aligns that grid to HMI
+(residual ≤ 0.13 px in all three series), resolves the ambiguity of both
+layers against HMI, rotates to the local frame and writes the campaign
+window directly (6 MB per file, no `slice` in the configs), the SHARP
+maps with the footprint cut out and `<tag>_layers.json`, from which the
+generator takes frame times, HMI steps and file names. The local-frame
+matrix needs the longitude of the field of view (`--l-angle`, default
+−32.0 for the morning; the tool stops and names the value if it is more
+than 0.5° off, 12:16: −29.7). SHARP steps: 08:28 series 08:24 / 08:36,
+08:39 series 08:36 (frames 0–4) / 08:48, 12:16 series 12:24.
+
+ME and weak-field azimuths follow the STiC convention (checked against
+the STiC azimuth). Against HMI the ME axis is rotated by +2.5°, STiC's
+by −1°, the weak field's by ±2.5°: within the accuracy of the reference,
+not corrected.
+
+On the cluster, per campaign and in this order: `bash nf2_cN/cN_jobs.sh
+make <template>` (writes the job scripts and the `hmi_frames_<series>/`
+links), `python check_nf2_inputs.py nf2_cN/*.yaml`, `bash
+nf2_cN/cN_jobs.sh smoke`, `bash nf2_cN/cN_jobs.sh submit`. `hmi_obs/`
+must hold the raw SHARP Br/Bt/Bp of every step used (08:24, 08:36, 08:48,
+12:24). Quality checks after the runs: `nf2_quality.py ... --crops
+output/nf2_me_wfa --hmi <folder with those raw SHARP files> --layers
+output/nf2_me_wfa/sst_mewfa2/<tag>_layers.json`.
+
+Not corrected: the chromospheric layer is seen 34° from the vertical, so
+a structure at 0.7 Mm appears 0.5 Mm (0.65") limbward of its footpoint.
 
 ### NF2 dataset order and SST window
 
